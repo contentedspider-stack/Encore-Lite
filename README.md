@@ -1,5 +1,7 @@
 # Encore-Lite
 
+Based on [Encore Lite](https://github.com/px86-dev/Encore-Lite) by [px86](https://github.com/px86-dev). Licensed under GPL-3.0.
+
 Run App Store apps that require iOS 17 or 18 on a jailbroken iPhone or iPad with iOS 16.
 
 An app's binaries are rewritten so that the APIs iOS 16 lacks come from shared compatibility libraries. Drivers, the
