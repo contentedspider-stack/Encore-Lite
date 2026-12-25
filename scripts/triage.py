@@ -211,6 +211,28 @@ def main():
         if term.get(k):
             print('termination  : %s %s' % (k, str(term[k])[:200]))
 
+    # dyld aborts at launch over a strong import iOS 16 does not provide. The backtrace is just dyld's halt path
+    # ("ignore backtrace"); the real signal is the termination reason naming the symbol. This is the clearest SHIM
+    # case — the rewriter should have weakened or redirected that symbol — so decide it here, before thread analysis.
+    reasons = ' '.join(term.get('reasons') or []) + ' ' + str(term.get('details') or '')
+    m = re.search(r'Symbol not found:\s*(\S+)', reasons)
+    if m or 'Symbol missing' in (term.get('indicator') or '') or (m and 'dyld' in reasons.lower()):
+        sym = m.group(1) if m else '(unnamed)'
+        lib = re.search(r'Referenced from:.*?/([^/]+)\s*\(', reasons)
+        print('\n=== verdict ===')
+        print('SHIM  — dyld aborted at LAUNCH: the binary imports %s strongly and iOS 16 has no provider.' % sym)
+        print('        The rewriter left this strong (dyld halts rather than binding NULL). Fix in the rewriter:')
+        print('        redirect it to the compat library if it exports it, else weaken it; or add a real shim.')
+        if lib:
+            print('        Referenced from: %s' % lib.group(1))
+        try:
+            dem = subprocess.run(['xcrun', 'swift-demangle', '-compact', sym], capture_output=True, text=True).stdout.strip()
+            if dem and dem != sym:
+                print('        %s = %s' % (sym, dem))
+        except Exception:
+            pass
+        return
+
     order, ambiguous = candidate_threads(d)
     reported = d.get('faultingThread', 0)
     ti = order[0]

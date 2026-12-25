@@ -511,7 +511,9 @@ const WitnessTable *(*originalGetWitnessTable)(const ProtocolConformanceDescript
 
 const WitnessTable *hookedGetWitnessTable(const ProtocolConformanceDescriptor *conformance, const Metadata *type,
                                           const void *const *arguments) {
-  if (arguments && conformance->getConditionalRequirements().size()) {
+  // conformance can be null here (seen from AppIntents resolving a witness table for a weak conformance descriptor
+  // that iOS 16 left NULL); dereferencing it below faults, so fall back to the original, which no-ops on null.
+  if (conformance && arguments && conformance->getConditionalRequirements().size()) {
     const PackConformance *kept = __atomic_load_n(&packBucket(conformance), __ATOMIC_ACQUIRE);
     while (kept && kept->descriptor != (const int32_t *)conformance) kept = kept->next;
     const size_t count = conformance->getConditionalRequirements().size();

@@ -62,7 +62,7 @@ void setWeak(Bytes &d, const Import &e, bool weak) {
     else { uint32_t v = load<uint32_t>(d, e.entryOffset); store<uint32_t>(d, e.entryOffset, weak ? v | 1 << 8 : v & ~(1u << 8)); }
 }
 
-// Frameworks absent from iOS 16 whose every import is therefore missing.
+// Frameworks absent from iOS 16 whose every import is therefore missing. A newer host may ship some: then they are like any other.
 const std::set<std::string> kUnmapped = {"libswiftObservation", "MarketplaceKit", "Symbols", "libswiftSynchronization",
                                          "libswift_errno", "libswift_stdio", "libswift_signal"};
 const std::set<std::string> kSplitOverlays = {"libswift_errno", "libswift_stdio", "libswift_signal"};
@@ -264,7 +264,7 @@ Bytes encore_rewrite_macho(const Bytes &original, const RewriteSettings &S, cons
     };
     auto missingHere = [&](const Import &e, const std::string &leaf, bool overlay) {
         const std::string &path = e.library, &n = e.name;
-        if (overlay || absentFramework(path) || kUnmapped.count(leaf) || known(found.missing, leaf, n) || S.catalog.count(leaf + "\t" + n)) return true;
+        if (overlay || absentFramework(path) || (kUnmapped.count(leaf) && !sys.listed(path)) || known(found.missing, leaf, n) || S.catalog.count(leaf + "\t" + n)) return true;
         return (starts(path, "/System/Library/") || starts(path, "/usr/lib/swift/")) && sys.listed(path) && !sys.has(path, n) &&
                !S.splitOverlaySymbols.count(n);
     };
@@ -422,7 +422,9 @@ Bytes encore_rewrite_macho(const Bytes &original, const RewriteSettings &S, cons
     return data;
 }
 
-Bytes encore_move_libraries(const Bytes &original, const std::map<std::string, std::string> &paths, std::set<std::string> &moved) {
+Bytes encore_move_libraries(Bytes original, const std::map<std::string, std::string> &paths, std::set<std::string> &moved) {
+    // `original` is taken by value and rewritten in place: `commands` is built in full from it before the header is
+    // touched, so a huge binary (e.g. a 399 MB main executable) needs one buffer here, not two. Output is unchanged.
     if (load<uint32_t>(original, 0) != MAGIC) fail("not a thin arm64 Mach-O");
     const uint64_t oldEnd = 32 + (uint64_t)load<uint32_t>(original, 20);
     uint64_t firstData = original.size();
@@ -453,7 +455,7 @@ Bytes encore_move_libraries(const Bytes &original, const std::map<std::string, s
     });
     if (found.empty()) return original;
     if (32 + commands.size() > firstData) fail("no header room for the libraries' new paths");
-    Bytes data = original;
+    Bytes &data = original;                                  // in place: `commands` is already built from these bytes
     memset(data.data() + 32, 0, std::max<uint64_t>(oldEnd - 32, commands.size()));
     memcpy(data.data() + 32, commands.data(), commands.size());
     store<uint32_t>(data, 20, (uint32_t)commands.size());
@@ -471,7 +473,7 @@ std::string encore_present_path(const std::string &path, ExportSource &sys) {
     return it != earlier.end() && !sys.ships(path) && sys.ships(it->second) ? it->second : path;
 }
 
-Bytes encore_present_libraries(const Bytes &original, ExportSource &sys, bool &changed) {
+Bytes encore_present_libraries(Bytes original, ExportSource &sys, bool &changed) {
     std::map<std::string, std::string> paths; std::set<std::string> moved;
     eachCommand(original, [&](uint32_t cmd, uint32_t, uint64_t at) {
         if (!isLoad(cmd)) return;
@@ -479,7 +481,7 @@ Bytes encore_present_libraries(const Bytes &original, ExportSource &sys, bool &c
         if (present != path) paths[path] = present;
     });
     changed = !paths.empty();
-    return changed ? encore_move_libraries(original, paths, moved) : original;
+    return changed ? encore_move_libraries(std::move(original), paths, moved) : std::move(original);
 }
 
 bool encore_requires(const Bytes &d, const std::map<std::string, std::string> &paths) {

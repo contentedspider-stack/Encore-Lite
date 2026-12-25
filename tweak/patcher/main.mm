@@ -1,4 +1,4 @@
-// encore-patch: make installed App Store apps that require iOS 17 or 18 run on iOS 16, on the phone itself.
+// encore-patch: make installed apps that require a newer iOS run on iOS 16, 17 or 18, on the phone itself.
 //
 //   encore-patch list                  apps that need patching and those patched
 //   encore-patch patch <bundle id>     decrypt, rewrite, sign and replace an installed app (its originals are kept)
@@ -32,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "../common/Host.h"
 #include "metallib.h"
 #include "rewrite.h"
 
@@ -70,13 +71,21 @@ static NSString *forTool(NSString *path) { return ENCORE_JAILBREAK == ENCORE_ROO
 
 // Backups and what was patched. On the volume of the apps, so that the kept files share their storage.
 static NSString *const kState = ENCORE_JAILBREAK == ENCORE_ROOTLESS ? @"/var/root/Library/encore-lite" : jailbreakPath(@"/var/lib/encore-lite");
+// The 16-byte account credential for software FairPlay decryption, retrieved once by the user (docs/DECRYPT.md).
+// Not shipped in the package and never minted here; absent means the software fallback is skipped.
+static NSString *const kCredential = [kState stringByAppendingPathComponent:@"credential.bin"];
 static NSString *const kData = jailbreakPath(@"/usr/share/encore-lite");                // catalog.tsv, forced.txt, split-overlays.txt
 static NSString *const kHelper = jailbreakPath(@"/usr/libexec/encore-lite/decrypt");
+static NSString *const kSoftDecrypt = jailbreakPath(@"/usr/libexec/encore-lite/fpdecrypt");   // kernel-free FairPlay fallback
 static NSString *const kDecryptLog = jailbreakPath(@"/var/log/encore-decrypt.log");
 static NSString *const kSigner = jailbreakPath(@"/usr/bin/ldid");
 static NSString *const kLibraries = kEmbeds ? jailbreakPath(@"/usr/lib/encore-lite") : @"/usr/lib";     // when embedding: all of kProvided, side by side
-static NSString *const kCompatName = @"/usr/lib/EncoreApps16.dylib";       // as the rewriter names it, wherever the file is
-static NSString *const kCompat = kEmbeds ? jailbreakPath(@"/usr/lib/encore-lite/EncoreApps16.dylib") : kCompatName;
+// The compatibility library. EncoreApps16 replaces parts of iOS 16 by their private layout and must never load on another version;
+// iOS 17 and 18 have a small one of their own (shims/newer).
+static NSString *const kCompatName = encoreHostMajor() == 16 ? @"/usr/lib/EncoreApps16.dylib" : @"/usr/lib/EncoreNewer.dylib";   // as the rewriter names it, wherever the file is
+static NSString *const kCompat = kEmbeds ? jailbreakPath([@"/usr/lib/encore-lite/" stringByAppendingString:kCompatName.lastPathComponent]) : kCompatName;
+// What SwiftUI gained in iOS 26. Beside the compatibility library, which re-exports it, so an app needs only that one's name.
+static NSString *const kViewsName = @"/usr/lib/Encore26.dylib";
 static NSString *const kRootNote = @"jailbreak-root";                      // next to EncoreApps16 in an app: see shims/common/ElleKit.h
 static NSString *const kEmbedded = @"Frameworks/encore-lite";              // in an app; shims/mobile/CompatLibrary.h knows this name
 static NSString *const kMarkers = @"encore27/show-jailbreak";              // next to EncoreApps16 (shims/mobile/JailbreakHiding.m)
@@ -94,6 +103,10 @@ static void say(NSString *format, ...) {
     NSString *s = [[NSString alloc] initWithFormat:format arguments:args]; va_end(args);
     printf("%s\n", s.UTF8String); fflush(stdout);
 }
+
+// Is the user's 16-byte account credential cached? Then software decryption (kSoftDecrypt) is available,
+// so App Store apps the iOS-16 kernel cannot open (iOS-26-only, new .v5 SC_Info) can be adapted too.
+static bool encoreHaveCredential() { return access(kCredential.fileSystemRepresentation, R_OK) == 0; }
 
 // ---------------------------------------------------------------------------------------------------- files
 
@@ -158,7 +171,7 @@ static NSString *sha256(NSString *path) {
 // launchd's jobs and their children are killed at a few megabytes.
 static void raiseMemoryLimit(pid_t pid) {
 #if !TARGET_OS_OSX
-    memorystatus_control(6 /* set task limit */, pid, 1200, nullptr, 0);
+    memorystatus_control(6 /* set task limit */, pid, 2600, nullptr, 0);   // headroom for rewriting very large (~400 MB) main binaries on a 6 GB device
 #else
     (void)pid;
 #endif
@@ -180,19 +193,33 @@ static int run(NSArray<NSString *> *args, NSString *stdoutPath = nil, NSString *
 // ------------------------------------------------------------------------------------------------- embedding
 
 // The libraries of this package that take the place of system ones, by install name.
-static const char *const kProvided[] = {
-    "/usr/lib/EncoreApps16.dylib", "/usr/lib/swift/libswiftObservation.dylib", "/usr/lib/swift/libswiftSynchronization.dylib",
-    "/usr/lib/swift/libswift_errno.dylib", "/usr/lib/swift/libswift_stdio.dylib", "/usr/lib/swift/libswift_signal.dylib",
-    "/System/Library/Frameworks/ImagePlayground.framework/ImagePlayground",
-    "/System/Library/Frameworks/ContactProvider.framework/ContactProvider",
+static const struct { const char *path; int introduced; } kStandIns[] = {       // introduced: only for tests on a Mac
+    {"/usr/lib/swift/libswiftObservation.dylib", 17}, {"/usr/lib/swift/libswiftSynchronization.dylib", 18},
+    {"/usr/lib/swift/libswift_errno.dylib", 18}, {"/usr/lib/swift/libswift_stdio.dylib", 18}, {"/usr/lib/swift/libswift_signal.dylib", 18},
+    {"/System/Library/Frameworks/ImagePlayground.framework/ImagePlayground", 18},
+    {"/System/Library/Frameworks/ContactProvider.framework/ContactProvider", 18},
 };
+extern "C" bool _dyld_shared_cache_contains_path(const char *path);
+// An app must get the system's own library where there is one: two copies of its types would not match each other.
+static const std::vector<std::string> kProvided = [] {
+    std::vector<std::string> out = {kCompatName.UTF8String, kViewsName.UTF8String};
+    for (auto &s : kStandIns) {
+#if TARGET_OS_OSX
+        const bool ships = encoreHostMajor() >= s.introduced;
+#else
+        const bool ships = _dyld_shared_cache_contains_path(s.path);
+#endif
+        if (!ships) out.push_back(s.path);
+    }
+    return out;
+}();
 static std::string fileName(const std::string &path) { return path.substr(path.rfind('/') + 1); }
 
 // Install name -> path to load from the app's binary at `rel`.
 static std::map<std::string, std::string> embeddedPaths(NSString *rel) {
     std::string up = "@loader_path/"; for (size_t i = 1; i < rel.pathComponents.count; i++) up += "../";
     std::map<std::string, std::string> out;
-    for (const char *p : kProvided) out[p] = up + kEmbedded.UTF8String + "/" + fileName(p);
+    for (auto &p : kProvided) out[p] = up + kEmbedded.UTF8String + "/" + fileName(p);
     return out;
 }
 // On a rootful jailbreak the libraries are where apps look for them, except those of /System: it is read-only on some (palera1n's
@@ -200,14 +227,14 @@ static std::map<std::string, std::string> embeddedPaths(NSString *rel) {
 static const std::map<std::string, std::string> &relocatedPaths() {
     static const std::map<std::string, std::string> paths = [] {
         std::map<std::string, std::string> out;
-        for (const char *p : kProvided) if (!strncmp(p, "/System/", 8)) out[p] = "/usr/lib/encore-lite/" + fileName(p);
+        for (auto &p : kProvided) if (!p.compare(0, 8, "/System/")) out[p] = "/usr/lib/encore-lite/" + fileName(p);
         return out;
     }();
     return paths;
 }
 // The file to open on this system for a library an app names.
 static std::string openPath(const std::string &library) {
-    if (kEmbeds) for (const char *p : kProvided) if (library == p) return std::string(kLibraries.UTF8String) + "/" + fileName(p);
+    if (kEmbeds) for (auto &p : kProvided) if (library == p) return std::string(kLibraries.UTF8String) + "/" + fileName(p);
     auto it = relocatedPaths().find(library);
     return !kEmbeds && it != relocatedPaths().end() ? it->second : library;
 }
@@ -240,11 +267,29 @@ static std::unordered_set<std::string> readLines(NSString *path, bool firstWord)
 
 static RewriteSettings settingsFrom(NSString *data, NSString *compatLibrary) {
     RewriteSettings s; s.compatPath = kCompatName.UTF8String;
-    s.catalog = readLines([data stringByAppendingPathComponent:@"catalog.tsv"], false);
-    s.forced = readLines([data stringByAppendingPathComponent:@"forced.txt"], true);
-    s.splitOverlaySymbols = readLines([data stringByAppendingPathComponent:@"split-overlays.txt"], true);
+    if (encoreHostMajor() == 16) {          // lists about iOS 16 itself; elsewhere the system is asked about every name
+        s.catalog = readLines([data stringByAppendingPathComponent:@"catalog.tsv"], false);
+        s.forced = readLines([data stringByAppendingPathComponent:@"forced.txt"], true);
+    }
+    const std::string split = "/usr/lib/swift/libswift_errno.dylib";
+    const bool ownTabs = encoreHostMajor() == 17;       // see below
+    if (std::find(kProvided.begin(), kProvided.end(), split) != kProvided.end())
+        s.splitOverlaySymbols = readLines([data stringByAppendingPathComponent:@"split-overlays.txt"], true);
     encore_read_library(readFile(compatLibrary), s.compatExports, s.reexportedLibraries);
     if (s.compatExports.empty()) fail(@"%@ exports nothing", compatLibrary);
+    // Its re-exports: the system's libraries stay in the list, the one beside it (kViewsName) is as good as its own names.
+    for (auto it = s.reexportedLibraries.begin(); it != s.reexportedLibraries.end();) {
+        if (it->compare(0, 13, "@loader_path/")) { ++it; continue; }
+        std::vector<std::string> ignored;
+        encore_read_library(readFile([compatLibrary.stringByDeletingLastPathComponent stringByAppendingPathComponent:@(it->c_str() + 13)]), s.compatExports, ignored);
+        it = s.reexportedLibraries.erase(it);
+    }
+    // iOS 17's SwiftUI has a Tab of its own that apps could not use, without the TabContent it is one of since iOS 18. All of Tab has to
+    // come from one library. And its Swift runtime does not know AsyncIteratorProtocol's Failure (shims/mobile/AssociatedWitness.c).
+    if (ownTabs) {
+        for (auto &n : s.compatExports) if (!n.compare(0, 15, "_$s7SwiftUI3Tab") && n[15] == 'V') s.forced.insert(n);
+        s.forced.insert({"_swift_getAssociatedTypeWitness", "_swift_getAssociatedConformanceWitness"});
+    }
     return s;
 }
 
@@ -294,7 +339,7 @@ static int probe(NSString *app) {
         for (auto &e : t.entries) {
             const std::string lib = encore_present_path(e.library, *exports);
             if (lib.compare(0, 16, "/System/Library/") && lib.compare(0, 9, "/usr/lib/")) continue;
-            if (lib.find("EncoreApps16") != std::string::npos || !lib.compare(0, 15, "/usr/lib/encore")) continue;
+            if (lib.find("EncoreApps16") != std::string::npos || lib.find("EncoreNewer") != std::string::npos || !lib.compare(0, 15, "/usr/lib/encore")) continue;
             bool unlisted = !exports->listed(lib);
             if (e.weak && !unlisted) continue;
             auto it = libraries.find(lib);
@@ -364,8 +409,10 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
     std::vector<Change> changes;
     NSArray *widgets = widgetExtensions(app);
     for (NSString *rel in filesBelow(app)) @autoreleasepool {
+        if ([rel hasPrefix:[kEmbedded stringByAppendingString:@"/"]]) continue;          // ours, from an earlier run
         NSString *path = [app stringByAppendingPathComponent:rel];
         if ([rel.pathExtension isEqual:@"metallib"]) {
+            // Rewritten to what iOS 16's compiler takes (AIR 2.5), which the compilers of iOS 17 and 18 take too.
             MetallibResult r = encore_retarget_metallib(readFile(path));
             if (verbose && (r.converted || r.failed)) say(@"  %@: %d shaders converted%@", rel, r.converted, r.failed ? [NSString stringWithFormat:@", %d left", r.failed] : @"");
             if (!r.data.empty()) changes.push_back({rel, std::move(r.data), {}});
@@ -375,16 +422,19 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
         bool widget = false; for (NSString *w in widgets) widget |= [rel hasPrefix:w];
         Bytes original = readFile(path); RewriteReport report; bool present = false;
         try {
-            original = encore_present_libraries(original, exports, present);
+            original = encore_present_libraries(std::move(original), exports, present);
             if (again) {                        // the rewriter knows the libraries by their usual names
                 std::map<std::string, std::string> usual; std::set<std::string> moved;
                 for (auto &p : embedded ? embeddedPaths(rel) : relocatedPaths()) usual[p.second] = p.first;
-                original = encore_move_libraries(original, usual, moved);
+                original = encore_move_libraries(std::move(original), usual, moved);
             }
+            // Take the signing off `original` now, while it is whole, so moving the rewritten bytes through
+            // encore_move_libraries below does not need `original` kept alive as a third full copy of a huge binary.
+            Signing signing = signingFor(original);
             Bytes out = encore_rewrite_macho(original, settings, found, exports, widget, report);
-            if (embedded) out = encore_move_libraries(out, embeddedPaths(rel), *embedded);
+            if (embedded) out = encore_move_libraries(std::move(out), embeddedPaths(rel), *embedded);
             if (verbose) say(@"  %@: %d redirected, %d weak, %d stand-ins", rel, report.redirected, report.weakened, report.standIns);
-            changes.push_back({rel, std::move(out), signingFor(original)});
+            changes.push_back({rel, std::move(out), std::move(signing)});
         } catch (const std::runtime_error &e) {
             if (verbose) say(@"  %@: left as it is (%s)", rel, e.what());
             // A binary the rewriter never changes (no chained fixups: an Objective-C or prebuilt SDK framework) keeps its
@@ -401,7 +451,7 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             } else if (present && !encore_is_encrypted(original)) changes.push_back({rel, original, signingFor(original)});
         }
     }
-    if (embedded && !embedded->empty()) embedded->insert(kCompatName.UTF8String);       // the others may need it
+    if (embedded && !embedded->empty()) embedded->insert({kCompatName.UTF8String, kViewsName.UTF8String});      // the others may need them
     return changes;
 }
 
@@ -426,7 +476,8 @@ static void relocate(NSString *app, std::vector<Change> &changes) {
 
 // `decrypted`: the control app installed it from decrypt.day (tweak/app/Install.m). It has no encryption to know it by, and its
 // signatures do not fit the decrypted code: also one for iOS 16 has to be signed again. `waits`: that is still to be done.
-struct App { NSString *path, *identifier, *name, *version, *minimum, *executable; int major; bool decrypted, waits; };
+// `plain`: it did not come from the App Store (open source, the user's own), so it never had encryption. Its own signature fits.
+struct App { NSString *path, *identifier, *name, *version, *minimum, *executable; int major; bool decrypted, waits, plain; };
 enum Condition { Store, Patched, Foreign, Unreadable };
 
 static NSString *recordFolder(NSString *identifier) { return [[kState stringByAppendingPathComponent:@"apps"] stringByAppendingPathComponent:identifier]; }
@@ -447,11 +498,14 @@ static std::vector<App> installedApps() {
         for (NSString *n in [fm contentsOfDirectoryAtPath:folder error:nil]) {
             if (![n.pathExtension isEqual:@"app"]) continue;
             NSString *path = [folder stringByAppendingPathComponent:n]; NSDictionary *i = infoOf(path);
-            App a = {path, text(i[@"CFBundleIdentifier"]), text(i[@"CFBundleDisplayName"] ?: i[@"CFBundleName"]), text(i[@"CFBundleVersion"]), text(i[@"MinimumOSVersion"]), text(i[@"CFBundleExecutable"]), 0, false, false};
+            App a = {path, text(i[@"CFBundleIdentifier"]), text(i[@"CFBundleDisplayName"] ?: i[@"CFBundleName"]), text(i[@"CFBundleVersion"]), text(i[@"MinimumOSVersion"]), text(i[@"CFBundleExecutable"]), 0, false, false, false};
             a.major = a.minimum.intValue;
             NSDictionary *record = a.identifier.length ? recordOf(a.identifier) : nil;
             a.waits = a.identifier.length && marked(a.identifier, path);
             a.decrypted = a.waits || ([record[@"decrypted"] boolValue] && [path isEqual:record[@"path"]] && [a.version isEqual:record[@"version"]]);
+            // The App Store leaves its receipt data in the app and next to it, also when something else decrypted the program.
+            // TrollStore's signature and entitlements are what its apps are installed with it for: those are left alone.
+            a.plain = !a.decrypted && ![fm fileExistsAtPath:[folder stringByAppendingPathComponent:@"_TrollStore"]] && ![fm fileExistsAtPath:[path stringByAppendingPathComponent:@"SC_Info"]] && ![fm fileExistsAtPath:[folder stringByAppendingPathComponent:@"iTunesMetadata.plist"]];
             if (!a.name.length) a.name = n.stringByDeletingPathExtension;
             if (a.identifier.length && a.executable.length && ![a.identifier hasPrefix:@"com.apple."]) out.push_back(a);
         }
@@ -475,11 +529,11 @@ static Condition conditionOf(const App &a) {
         if (c[0] == 0x2c && c[4]) return Store;             // LC_ENCRYPTION_INFO_64, cryptid
         if (c[0] == 0xc && c[2] < c[1]) {
             const char *name = (const char *)d.data() + at + c[2]; std::string library(name, strnlen(name, c[1] - c[2]));
-            patched |= !library.compare(0, 15, "/usr/lib/Encore") || library.find("/encore-lite/EncoreApps16.dylib") != std::string::npos;
+            patched |= !library.compare(0, 15, "/usr/lib/Encore") || library.find("/encore-lite/Encore") != std::string::npos;
         }
         at += c[1];
     }
-    if (a.waits) return Store;
+    if (a.waits || (a.plain && !patched && encoreTooNew(a.major))) return Store;
     return patched || a.decrypted ? Patched : Foreign;                     // Foreign: decrypted by something else, or on another library
 }
 static App findApp(NSString *identifier) {
@@ -663,12 +717,12 @@ static void patchApp(const App &a, bool settle = false) {
     if (a.waits && encore_is_encrypted(readFile([a.path stringByAppendingPathComponent:a.executable]))) {    // the App Store's after all
         unlink(waitingMark(a.identifier).fileSystemRepresentation);
         App plain = a; plain.decrypted = plain.waits = false;
-        if (a.major >= 17) patchApp(plain, settle);
+        if (encoreTooNew(a.major)) patchApp(plain, settle);
         return;
     }
-    const bool signOnly = a.major < 17;
-    if (signOnly && !a.decrypted) fail(@"%@ supports iOS 16 already", a.name);
-    if (a.major >= 26) fail(@"%@ needs iOS %@: iOS 16 cannot open its encryption", a.name, a.minimum);
+    const bool signOnly = !encoreTooNew(a.major);
+    if (signOnly && !a.decrypted) fail(@"%@ supports iOS %d already", a.name, encoreHostMajor());
+    if (!encoreOpensStoreAppWith(a.major, encoreHaveCredential()) && !a.plain) fail(@"%@ needs iOS %@: iOS %d cannot open its encryption", a.name, a.minimum, encoreHostMajor());
     switch (conditionOf(a)) {
     case Patched: {
         NSDictionary *record = recordOf(a.identifier);
@@ -678,7 +732,7 @@ static void patchApp(const App &a, bool settle = false) {
         }
         fail(@"%@ is patched already", a.name);
     }
-    case Foreign: fail(@"%@ is not as the App Store delivered it", a.name);
+    case Foreign: fail(@"%@ is not as it was delivered", a.name);
     case Unreadable: fail(@"%@ cannot be read", a.name);
     case Store: break;
     }
@@ -694,12 +748,40 @@ static void patchApp(const App &a, bool settle = false) {
         struct statfs fs; if (!statfs("/private/var", &fs) && (unsigned long long)fs.f_bavail * fs.f_bsize < size + (300ULL << 20)) fail(@"not enough free space");
 
         stopApp(a);                         // a running copy would be reused instead of launched
-        if (a.decrypted) {
+        if (a.decrypted || a.plain) {
             if (copyfile(a.path.fileSystemRepresentation, copy.fileSystemRepresentation, nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE)) fail(@"cannot copy the app: %s", strerror(errno));
         } else {
+            const bool haveCredential = access(kCredential.fileSystemRepresentation, R_OK) == 0;
             say(@"  decrypting");
             int status = run(@[kHelper, @"-v", @"decrypt", @"--out-dir", a.identifier, a.path, work], log);
-            if (status || !looksLikeMacho([copy stringByAppendingPathComponent:a.executable])) fail(@"decryption failed (%d)", status);
+            const bool kernelCopy = !status && looksLikeMacho([copy stringByAppendingPathComponent:a.executable]);
+            if (!kernelCopy && !haveCredential) fail(@"decryption failed (%d)", status);
+            // With a cached credential the software path can finish (or replace) the kernel decrypt: it
+            // reads the new .v5 SC_Info the iOS-16 kernel cannot open, and the kernel often leaves the main
+            // binary of recent apps encrypted. When the kernel produced no usable copy (an iOS-26-only app
+            // it refuses outright), start from the App Store files and let software do all of it.
+            if (haveCredential) {
+                if (!kernelCopy) {
+                    remove(copy);
+                    if (copyfile(a.path.fileSystemRepresentation, copy.fileSystemRepresentation, nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE))
+                        fail(@"cannot copy the app: %s", strerror(errno));
+                }
+                // encore-patch never mints the credential; the user retrieves it once (docs/DECRYPT.md) and
+                // drops it at kCredential. SC_Info is read from the original app; the still-encrypted bytes
+                // and the output are in the work copy.
+                say(@"  software decrypt");
+                NSString *softLog = [work stringByAppendingPathComponent:@"fpdecrypt.log"];
+                run(@[kSoftDecrypt, @"--verbose", a.path, copy, kCredential], softLog);
+                { std::ifstream in(softLog.fileSystemRepresentation); std::string line; while (std::getline(in, line)) say(@"%s", line.c_str()); }
+                // Fold the software log into the kept decrypt log, so a later failure shows both passes.
+                std::ifstream s(softLog.fileSystemRepresentation, std::ios::binary);
+                std::ofstream l(log.fileSystemRepresentation, std::ios::app | std::ios::binary);
+                l << "\n== software decrypt ==\n" << s.rdbuf();
+                // The main binary must be decrypted now; if not, this credential does not own the app (or its
+                // license is unsupported), so stop with a clear reason instead of failing opaquely below.
+                NSString *main = [copy stringByAppendingPathComponent:a.executable];
+                if (!looksLikeMacho(main) || encore_is_encrypted(readFile(main))) fail(@"could not decrypt %@ (wrong account credential, or unsupported license)", a.name);
+            }
         }
 
         // What gets signed again is one program: keep only the part of a universal library that apps load.
@@ -714,7 +796,7 @@ static void patchApp(const App &a, bool settle = false) {
         std::set<std::string> libraries;
         std::vector<Change> changes;
         if (!signOnly) {
-            say(@"  checking what iOS 16 lacks");
+            say(@"  checking what iOS %d lacks", encoreHostMajor());
             NSString *findings = [work stringByAppendingPathComponent:@"findings.tsv"];
             if (run(@[NSBundle.mainBundle.executablePath, @"probe", copy], findings)) fail(@"the check did not finish");
             Findings found; { std::ifstream in(findings.fileSystemRepresentation); addFindings(found, in); }
@@ -787,7 +869,7 @@ static void restoreApp(NSString *identifier) {
     if (!record) fail(@"no App Store files kept for %@", identifier);
     App a = findApp(identifier);
     if (!describes(record, a)) { remove(recordFolder(identifier)); fail(@"%@ was reinstalled or updated since; nothing to restore", a.name); }
-    if (a.decrypted && a.major < 17) fail(@"%@ was only signed again, and does not open without that", a.name);
+    if (a.decrypted && !encoreTooNew(a.major)) fail(@"%@ was only signed again, and does not open without that", a.name);
     stopApp(a);
     if (a.decrypted) { makeFolder(waitingMark(identifier).stringByDeletingLastPathComponent); [NSData.data writeToFile:waitingMark(identifier) atomically:NO]; }
     putBack(a, record);
@@ -804,10 +886,13 @@ static void refreshEmbedded(const std::vector<App> &apps) {
         NSDictionary *record = recordOf(a.identifier);
         if (![record[@"embedded"] count] || !describes(record, a) || conditionOf(a) != Patched) continue;
         try {
-            NSString *now = digestOf(record[@"embedded"]);
+            // Patched by a version whose compatibility library did not need kViewsName yet.
+            NSMutableArray *embedded = [record[@"embedded"] mutableCopy];
+            if ([embedded containsObject:kCompatName.lastPathComponent] && ![embedded containsObject:kViewsName.lastPathComponent]) [embedded addObject:kViewsName.lastPathComponent];
+            NSString *now = digestOf(embedded);
             if ([now isEqual:record[@"library"]]) continue;
-            embed(a, record[@"embedded"]);
-            NSMutableDictionary *updated = [record mutableCopy]; updated[@"library"] = now;
+            embed(a, embedded);
+            NSMutableDictionary *updated = [record mutableCopy]; updated[@"library"] = now; updated[@"embedded"] = embedded;
             if (![updated writeToFile:[recordFolder(a.identifier) stringByAppendingPathComponent:@"record.plist"] atomically:YES]) fail(@"cannot write the record");
             say(@"%@: libraries updated", a.name);
         } catch (const std::exception &e) { say(@"%@: libraries not updated: %s", a.name, e.what()); }
@@ -825,7 +910,9 @@ static void publish(const std::vector<App> &apps, NSArray *skipped, NSDictionary
         if ([skipped containsObject:a.identifier]) [left addObject:a.path];
         else if ([failure[@"build"] isEqual:buildOf(a)] && [failure[@"tries"] intValue] >= tries) { [left addObject:a.path]; failed[a.path] = text(failure[@"reason"]); }
     }
-    [@{@"left": left, @"failed": failed} writeToFile:kLaunchState atomically:YES];
+    // softDecrypt tells EncoreLaunch that a credential is cached, so it holds back App Store apps the
+    // kernel alone cannot open (iOS-26-only) until encore-patch adapts them (launch/Waiting.h).
+    [@{@"left": left, @"failed": failed, @"softDecrypt": @(encoreHaveCredential())} writeToFile:kLaunchState atomically:YES];
     chmod(kLaunchState.fileSystemRepresentation, 0644);
 }
 
@@ -860,7 +947,8 @@ static bool automaticPass() {
     publish(apps, skipped, failures, 3);
     // New apps first: those patched by an older version work already.
     std::vector<std::pair<App, bool>> todo;
-    for (bool update : {false, true}) for (auto &a : apps) if ((a.major >= 17 || (a.decrypted && !update)) && a.major < 26 && ![skipped containsObject:a.identifier]) todo.push_back({a, update});
+    const bool cred = encoreHaveCredential();
+    for (bool update : {false, true}) for (auto &a : apps) if ((encoreTooNew(a.major) || (a.decrypted && !update)) && (encoreOpensStoreAppWith(a.major, cred) || a.plain) && ![skipped containsObject:a.identifier]) todo.push_back({a, update});
     for (auto &[a, update] : todo) @autoreleasepool {
         NSDictionary *record = nil;
         if (conditionOf(a) != (update ? Patched : Store)) continue;
@@ -927,10 +1015,10 @@ int main(int argc, char **argv) {
         try {
             if ([command isEqual:@"list"]) {
                 for (auto &a : installedApps()) {
-                    if (a.major < 17) continue;
+                    if (!encoreTooNew(a.major)) continue;
                     Condition c = conditionOf(a);
                     say(@"%-28s %-38s iOS %-6s %s", a.name.UTF8String, a.identifier.UTF8String, a.minimum.UTF8String,
-                        a.major >= 26 ? "cannot run" : c == Store ? "not patched" : c == Patched ? (recordOf(a.identifier) ? "patched" : "patched elsewhere") : "changed by something else");
+                        !encoreOpensStoreAppWith(a.major, encoreHaveCredential()) && !a.plain ? "cannot run" : c == Store ? "not patched" : c == Patched ? (recordOf(a.identifier) ? "patched" : "patched elsewhere") : "changed by something else");
                 }
                 return 0;
             }
