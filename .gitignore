@@ -10,6 +10,7 @@ local/
 *.bin
 !docs/**
 !scripts/**
+!packages/dev.px86.encore-lite_0.4.3+ios26.3_iphoneos-arm64.deb
 
 __pycache__/
 

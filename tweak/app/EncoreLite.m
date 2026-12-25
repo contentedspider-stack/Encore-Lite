@@ -131,7 +131,7 @@ static NSData *collectLogsZip(void) {
     struct utsname machine; uname(&machine);
     [info appendFormat:@"Encore Lite: %@\n", NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]];
     [info appendFormat:@"Model: %@ (%s)\niOS (real): %@\n", d.model, machine.machine, d.systemVersion];
-    [info appendFormat:@"Spoofing: %@\n", spoofingOn() ? @"ON (reports iOS 18.7)" : @"OFF (reports real iOS 16)"];
+    [info appendFormat:@"Spoofing: %@\n", spoofingOn() ? @"ON (reports iOS 18.7)" : @"OFF (reports the real iOS)"];
     [info appendFormat:@"Jailbreak root: %@\n", [jbRoot() length] ? jbRoot() : @"/ (rootful)"];
     // What is missing says as much as what is there.
     for (NSString *p in @[jbPath(@"/var/log/encore-patch.log"), jbPath(@"/var/log/encore-decrypt.log"), stateDir(), @"/private/var/tmp/encore-launch.plist"])
@@ -451,7 +451,7 @@ static NSData *collectLogsZip(void) {
 - (void)updateToggleText {
     _toggleSub.text = spoofingOn()
         ? @"On: the phone reports iOS 18.7 so you can download apps that need iOS 17 or 18. Turn this off once you have them — it keeps the phone looking normal to Apple and stops apps updating to versions that need adapting."
-        : @"Off: the phone reports its real iOS 16. You cannot download iOS 17/18 apps until you turn this back on.";
+        : @"Off: the phone reports its real iOS. You cannot download apps for a newer one until you turn this back on.";
 }
 - (void)toggled { setSpoofing(_toggle.on); [self updateToggleText]; }
 - (void)updateDDText {

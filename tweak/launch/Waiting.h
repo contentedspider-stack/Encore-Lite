@@ -1,5 +1,6 @@
 // Whether an installed app still waits for encore-patch. Shared by EncoreLaunch and its test on the Mac.
 #import <Foundation/Foundation.h>
+#import "../common/Host.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -44,18 +45,21 @@ static NSString *encoreFailure(NSString *app, NSString *state) {
 
 static BOOL encoreWaits(NSString *app, NSString *state, NSString *marks) {
     if (![app containsString:@"/containers/Bundle/Application/"]) return NO;
-    NSArray *left = [NSDictionary dictionaryWithContentsOfFile:state][@"left"];
+    NSDictionary *published = [NSDictionary dictionaryWithContentsOfFile:state];
+    NSArray *left = published[@"left"];
     if (![left isKindOfClass:NSArray.class]) return NO;
+    BOOL softDecrypt = [published[@"softDecrypt"] isKindOfClass:NSNumber.class] && [published[@"softDecrypt"] boolValue];
     NSString *(^plain)(NSString *) = ^(NSString *path) { return [path hasPrefix:@"/private/"] ? [path substringFromIndex:8] : path; };
     for (NSString *path in left) if ([path isKindOfClass:NSString.class] && [plain(path) isEqual:plain(app)]) return NO;
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
     NSString *minimum = info[@"MinimumOSVersion"], *program = info[@"CFBundleExecutable"], *identifier = info[@"CFBundleIdentifier"];
     for (id value in @[minimum ?: @0, program ?: @0, identifier ?: @0]) if (![value isKindOfClass:NSString.class]) return NO;
-    if (minimum.intValue >= 26 || [identifier hasPrefix:@"com.apple."]) return NO;      // as in automaticPass
+    if ([identifier hasPrefix:@"com.apple."]) return NO;
     BOOL encrypted = encoreEncrypted([app stringByAppendingPathComponent:program]);
+    if (encrypted && !encoreOpensStoreAppWith(minimum.intValue, softDecrypt)) return NO; // as in automaticPass
     // Installed from decrypt.day: not encrypted, but marked until it is signed again (waitingMark in patcher/main.mm).
     // The mark names the copy that is being replaced, if there is one.
     NSString *replaced = [NSString stringWithContentsOfFile:[marks stringByAppendingPathComponent:identifier] encoding:NSUTF8StringEncoding error:nil];
     if (!encrypted && replaced && ![plain(replaced) isEqual:plain(app)]) return YES;
-    return encrypted && minimum.intValue >= 17;
+    return encrypted && encoreTooNew(minimum.intValue);
 }

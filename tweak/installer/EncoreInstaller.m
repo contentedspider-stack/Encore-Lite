@@ -1,16 +1,17 @@
-// EncoreInstaller: let iOS 16 download and install apps that require iOS 17 or 18.
+// EncoreInstaller: let iOS 16, 17 and 18 download and install apps that require a newer version.
 //
 // Loaded into installd and its helpers, where the installer compares an app's minimum version with the system's, and
 // into appstored, where the App Store tells Apple which version to send. Apps from Apple are left alone.
 // Create /private/var/tmp/encore-installer.off to get the system's own behaviour back.
 #import <Foundation/Foundation.h>
+#import "../common/Host.h"
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <unistd.h>
 
-// The newest version whose apps iOS 16 can decrypt: apps that require iOS 26 come only with newer FairPlay data.
+// The newest version whose App Store apps can be opened here: see encoreOpensStoreApp in common/Host.h.
 static NSString *const kVersion = @"18.7", *const kBuild = @"22H20";
 
 static BOOL enabled(void) { return access("/private/var/tmp/encore-installer.off", F_OK) != 0; }
@@ -18,9 +19,16 @@ static BOOL enabled(void) { return access("/private/var/tmp/encore-installer.off
 // Apps from decrypt.day (tweak/store) are installed with the version spoof off.
 static BOOL installs(void) { return enabled() || access("/private/var/tmp/encore-decryptday.on", F_OK) == 0; }
 
-static IMP hook(Class cls, const char *name, id block) {
+// On iOS 16 the methods are known. Elsewhere only when the method has the arguments it has there: a wrong one would stop the installer.
+static IMP hook(Class cls, const char *name, const char *types, id block) {
     Method m = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
-    return m ? method_setImplementation(m, imp_implementationWithBlock(block)) : NULL;
+    if (!m) return NULL;
+    if (encoreHostMajor() != 16) {
+        char plain[64] = {0}; size_t n = 0;                 // the encoding without the offsets
+        for (const char *c = method_getTypeEncoding(m) ?: ""; *c && n < sizeof plain - 1; c++) if (*c < '0' || *c > '9') plain[n++] = *c;
+        if (strcmp(plain, types)) { os_log_error(OS_LOG_DEFAULT, "EncoreInstaller: %{public}s is %{public}s", name, plain); return NULL; }
+    }
+    return method_setImplementation(m, imp_implementationWithBlock(block));
 }
 
 // ------------------------------------------------------------------------------------------------- installing
@@ -47,28 +55,28 @@ static void hookInstaller(void) {
     {
         SEL s = sel_registerName("isApplicableToOSVersion:error:");
         __block IMP old = NULL;
-        old = hook(bundle, sel_getName(s), ^BOOL(id self, id os, Error error) {
+        old = hook(bundle, sel_getName(s), "B@:@^@", ^BOOL(id self, id os, Error error) {
             return allow(((BOOL (*)(id, SEL, id, Error))old)(self, s, os, error), self, os, error);
         });
     }
     {
         SEL s = sel_registerName("isMinimumOSVersion:applicableToOSVersion:error:");
         __block IMP old = NULL;
-        old = hook(bundle, sel_getName(s), ^BOOL(id self, id minimum, id os, Error error) {
+        old = hook(bundle, sel_getName(s), "B@:@@^@", ^BOOL(id self, id minimum, id os, Error error) {
             return allow(((BOOL (*)(id, SEL, id, id, Error))old)(self, s, minimum, os, error), self, os, error);
         });
     }
     {
         SEL s = sel_registerName("_isMinimumOSVersion:applicableToOSVersion:requiredOS:error:");
         __block IMP old = NULL;
-        old = hook(bundle, sel_getName(s), ^BOOL(id self, id minimum, id os, unsigned long long required, Error error) {
+        old = hook(bundle, sel_getName(s), "B@:@@Q^@", ^BOOL(id self, id minimum, id os, unsigned long long required, Error error) {
             return allow(((BOOL (*)(id, SEL, id, id, unsigned long long, Error))old)(self, s, minimum, os, required, error), self, os, error);
         });
     }
     {   // Extension points that iOS 16 does not know.
         SEL s = sel_registerName("validateBundleMetadataWithError:");
         __block IMP old = NULL;
-        old = hook(objc_getClass("MIExtensionKitBundle"), sel_getName(s), ^BOOL(id self, Error error) {
+        old = hook(objc_getClass("MIExtensionKitBundle"), sel_getName(s), "B@:^@", ^BOOL(id self, Error error) {
             return allow(((BOOL (*)(id, SEL, Error))old)(self, s, error), self, nil, error);
         });
     }
@@ -100,19 +108,19 @@ static void hookStore(void) {
     for (NSArray *pair in @[@[@"productVersion", kVersion], @[@"buildVersion", kBuild]]) {
         SEL s = NSSelectorFromString(pair[0]); NSString *newer = pair[1];
         __block IMP old = NULL;
-        old = hook(device, sel_getName(s), ^id(id self) { return enabled() ? newer : ((id (*)(id, SEL))old)(self, s); });
+        old = hook(device, sel_getName(s), "@@:", ^id(id self) { return enabled() ? newer : ((id (*)(id, SEL))old)(self, s); });
     }
     {
         SEL s = sel_registerName("dataTaskWithRequest:completionHandler:");
         __block IMP old = NULL;
-        old = hook(session, sel_getName(s), ^id(id self, NSURLRequest *request, id handler) {
+        old = hook(session, sel_getName(s), "@@:@@?", ^id(id self, NSURLRequest *request, id handler) {
             return ((id (*)(id, SEL, id, id))old)(self, s, withNewerVersion(request), handler);
         });
     }
     {
         SEL s = sel_registerName("dataTaskWithRequest:");
         __block IMP old = NULL;
-        old = hook(session, sel_getName(s), ^id(id self, NSURLRequest *request) {
+        old = hook(session, sel_getName(s), "@@:@", ^id(id self, NSURLRequest *request) {
             return ((id (*)(id, SEL, id))old)(self, s, withNewerVersion(request));
         });
     }
@@ -120,7 +128,7 @@ static void hookStore(void) {
 
 __attribute__((constructor)) static void start(void) {
     @autoreleasepool {
-        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 16) return;
+        if (!encoreSupportsHost()) return;
         hookInstaller();
         if (!strcmp(getprogname(), "appstored")) hookStore();
         os_log(OS_LOG_DEFAULT, "EncoreInstaller: loaded in %{public}s", getprogname());

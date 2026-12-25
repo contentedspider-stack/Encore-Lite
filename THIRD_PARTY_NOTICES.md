@@ -3,6 +3,8 @@
 | Part | From | License |
 | --- | --- | --- |
 | `third_party/ipadecrypt-helper/` | [londek/ipadecrypt](https://github.com/londek/ipadecrypt) | MIT, `third_party/ipadecrypt-helper/LICENSE` |
+| `third_party/fairplay-decrypt/` (vendored Python + our C++ port in `fpcore.*`, `fpdecrypt.cpp`) | fairplay-decrypt | GPL-3.0, `third_party/fairplay-decrypt/LICENSE` |
+| `third_party/ipadecrypt-credmint-bundle/` (prebuilt host-only credential-mint helpers; not shipped) | [londek/ipadecrypt](https://github.com/londek/ipadecrypt) | MIT, `third_party/ipadecrypt-credmint-bundle/LICENSE` |
 | `shims/observation/` | [Swift](https://github.com/swiftlang/swift), modified | Apache 2.0 with Runtime Library Exception, `docs/licenses/swift.txt` |
 | `scripts/modern/swiftrt/proto/` | Ports of parts of the Swift 6.4 runtime and standard library, modified | same |
 | `shims/missing/runtime/Int128/` | `Int128` and `UInt128` of the Swift standard library, modified | same |

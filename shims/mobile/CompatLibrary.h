@@ -1,6 +1,6 @@
 // The shared compatibility library a rewritten image links: EncoreApps16 (iOS 16 SwiftUI path) or
 // EncoreModern16 (EncoreModern path, iOS 27 SwiftUI under /usr/lib/encore27). Load-time fixups in this
-// library act only on images that link one of them.
+// library act only on images that link one of them. EncoreNewer is the one for iOS 17 and 18 (shims/newer).
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -9,7 +9,7 @@
 // By file name: it is in /usr/lib, or in the app (@loader_path/...) when the jailbreak is rootless.
 static inline bool encoreIsCompatLibrary(const char *path) {
     const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
-    return !strcmp(name, "EncoreApps16.dylib") || !strcmp(name, "EncoreModern16.dylib");
+    return !strcmp(name, "EncoreApps16.dylib") || !strcmp(name, "EncoreModern16.dylib") || !strcmp(name, "EncoreNewer.dylib");
 }
 
 // Whether an image inside an app's bundle is one of ours, put there by tweak/patcher: not the app's own code.

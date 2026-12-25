@@ -29,6 +29,7 @@ import rewrite_app  # noqa: E402
 from apple_platform import target_platform  # noqa: E402
 
 PATCHER = [HERE / 'patcher' / n for n in ('metallib.cpp', 'rewrite.cpp', 'exports.cpp', 'main.mm')]
+SOFT_DECRYPT = [ROOT / 'third_party/fairplay-decrypt' / n for n in ('fpcore.cpp', 'fpdecrypt.cpp')]   # kernel-free FairPlay fallback
 FLAGS = ['-O2', '-Wall', '-Werror', '-Wno-missing-field-initializers', '-framework', 'Foundation']
 SUPPORT = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip() + '/System/iOSSupport/'
 UIKIT = ('-iframework', SUPPORT + 'System/Library/Frameworks', '-isystem', SUPPORT + 'usr/include', '-framework', 'UIKit')
@@ -134,6 +135,8 @@ def components(jailbreak, patcher, installer, launch, store, data):
         **libraries,
         'usr/bin/encore-patch': patcher,
         'usr/libexec/encore-lite/decrypt': build / 'decrypt/ipadecrypt-helper-arm64',
+        'usr/libexec/encore-lite/fpdecrypt': OUT / 'device/fpdecrypt',
+
         'usr/libexec/encore-lite/widget-memory': build / 'widget-memory/encore-widget-memory',
         TWEAKS + 'EncoreUIKit16.dylib': build / 'uikit/EncoreUIKit16.dylib',
         TWEAKS + 'EncoreInstaller.dylib': installer,
@@ -148,6 +151,8 @@ def components(jailbreak, patcher, installer, launch, store, data):
         'usr/share/doc/encore-lite/LICENSE': ROOT / 'LICENSE',
         'usr/share/doc/encore-lite/THIRD_PARTY_NOTICES.md': ROOT / 'THIRD_PARTY_NOTICES.md',
         'usr/share/doc/encore-lite/ipadecrypt-LICENSE': ROOT / 'third_party/ipadecrypt-helper/LICENSE',
+        'usr/share/doc/encore-lite/fairplay-decrypt-LICENSE': ROOT / 'third_party/fairplay-decrypt/LICENSE',
+        'usr/share/doc/encore-lite/DECRYPT.md': ROOT / 'docs/DECRYPT.md',
         **{'usr/share/doc/encore-lite/' + p.name: p for p in sorted((ROOT / 'docs/licenses').iterdir())},
         **{DATA + p.name: p for p in sorted(data.iterdir())},
     }
@@ -220,6 +225,7 @@ def main():
     run('bash', str(HERE / 'app' / 'build_app.sh'))     # the Home Screen control app (one arm64 bundle for every package)
     with ThreadPoolExecutor() as pool:
         host = pool.submit(run, 'clang++', '-std=c++17', '-fobjc-arc', *PATCHER, *FLAGS, '-o', OUT / 'host/encore-patch')
+        soft = pool.submit(device, SOFT_DECRYPT, 'fpdecrypt', '-std=c++17', '-Wno-deprecated-declarations')   # one arm64 binary for every package
         built = {}
         for architecture, (number, root, _embeds, _system) in JAILBREAKS.items():
             built[architecture] = (
@@ -229,6 +235,7 @@ def main():
                               '%s/%s%s.dylib' % (root, TWEAKS, name), *more, architectures=('arm64', 'arm64e'))
                   for folder, name, more in (('installer', 'EncoreInstaller', ()), ('launch', 'EncoreLaunch', ()), ('store', 'EncoreStore', (*UIKIT, '-framework', 'QuartzCore')))))
         host.result()
+        soft.result()
         for architecture, (patcher, installer, launch, store) in built.items():
             files = components(JAILBREAKS[architecture], patcher.result(), installer.result(), launch.result(), store.result(), data)
             out = package(architecture, files)

@@ -1,6 +1,6 @@
 // EncoreLaunch: say that an app is still being adapted, or could not be, instead of letting it crash without a word.
 //
-// Loaded into SpringBoard. An app that needs iOS 17 or 18 stops at launch until encore-patch has replaced its program, and opening it
+// Loaded into SpringBoard. An app that needs a newer iOS stops at launch until encore-patch has replaced its program, and opening it
 // meanwhile disturbs the decryption, which launches it too. The decryption's own launches are suspended ones and pass.
 #import "Waiting.h"
 #include <dlfcn.h>
@@ -62,7 +62,7 @@ static BOOL held(id application) {
     NSString *name = get(application, "displayName");
     if (![name isKindOfClass:NSString.class] || !name.length) name = url.lastPathComponent.stringByDeletingPathExtension;
     if (waits) explain([NSString stringWithFormat:@"“%@” Is Not Ready Yet", name],
-                       @"Encore Lite is still adapting it for iOS 16. This usually takes about a minute. Try again shortly.", url.path);
+                       [NSString stringWithFormat:@"Encore Lite is still adapting it for iOS %d. This usually takes about a minute. Try again shortly.", encoreHostMajor()], url.path);
     // It opens all the same, and most likely closes at once: say why.
     else explain([NSString stringWithFormat:@"“%@” Could Not Be Adapted", name],
                  [NSString stringWithFormat:@"It will probably close right away. Keep the phone unlocked: Encore Lite tries again within half an hour. "
@@ -72,7 +72,7 @@ static BOOL held(id application) {
 
 __attribute__((constructor)) static void start(void) {
     @autoreleasepool {
-        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 16) return;
+        if (!encoreSupportsHost()) return;
         {   // Icons: the home screen, the dock, the App Library.
             const char *name = "activateApplication:fromIcon:location:activationSettings:actions:"; SEL s = sel_registerName(name);
             __block IMP old = NULL;
