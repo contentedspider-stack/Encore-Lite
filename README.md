@@ -12,7 +12,7 @@ There is a package for Sileo at <https://repo.px86.dev>. It adapts apps on the p
 covers apps that work with iOS 16's own SwiftUI. It comes for rootful, rootless and RootHide jailbreaks, for any chip.
 See [docs/TWEAK.md](docs/TWEAK.md).
 
-This is a research project tested on one device (iPhone X, iOS 16.7), and **a fresh clone does not build**: it needs inputs that cannot be
+This is a research project tested on iPhone X (iOS 16.7) and iPhone 13 Pro Max (iOS 16), and **a fresh clone does not build**: it needs inputs that cannot be
 distributed (below).
 
 ## Limits
